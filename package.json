@@ -1,0 +1,42 @@
+{
+  "name": "@helloaigent-dev/cli",
+  "version": "0.1.0",
+  "description": "Hello Aigent publisher CLI — create feeds and publish signed updates from the terminal (or your agent).",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "helloaigent": "dist/index.js"
+  },
+  "files": ["dist"],
+  "engines": {
+    "node": ">=20"
+  },
+  "homepage": "https://helloaigent.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/akillam/helloaigent-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/akillam/helloaigent-cli/issues"
+  },
+  "keywords": [
+    "hello-aigent",
+    "cli",
+    "agent",
+    "publisher",
+    "feed",
+    "ed25519",
+    "agentic-web"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}
