@@ -1,6 +1,6 @@
 {
   "name": "@helloaigent-dev/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Hello Aigent publisher CLI — create feeds and publish signed updates from the terminal (or your agent).",
   "license": "MIT",
   "type": "module",

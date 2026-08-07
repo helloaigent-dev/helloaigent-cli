@@ -24,12 +24,13 @@ plain `curl` equivalent — see the docs linked from each command.
 
 ```
 helloaigent feed create   --title <t> --publisher <name> --site <url> --description <d>
-                          [--topics a,b,c] [--id <slug>]   (needs admin token)
-helloaigent feed list                                       (needs admin token)
+                          [--topics a,b,c] [--id <slug>]   (needs a workspace API key or admin token)
+helloaigent feed list                                       (needs a workspace API key or admin token)
 helloaigent feed discovery <feed-id> [--out <file>]         (public)
 helloaigent publish       --feed <id> --type <offer|announcement|restock|content>
                           --title <t> --summary <s> (--body <md> | --body-file <path>)
-                          [--data <json>] [--action <json> ...]   (needs publish token)
+                          [--data <json>] [--action <json> ...]   (needs a publish token, or a
+                          workspace API key for a feed you own)
 helloaigent health <feed-id>                                (public) discovery reachable,
                           key present, schema sanity — exits 1 if degraded
 helloaigent help                                             (also: no args, or --help)
@@ -37,7 +38,8 @@ helloaigent help                                             (also: no args, or 
 
 - `feed create` — mint a feed + Ed25519 keypair + publisher token. The publisher
   token is shown **once** in the response — save it immediately.
-- `feed list` — list feeds owned by the admin token.
+- `feed list` — with a workspace API key, lists only your workspace's feeds; with
+  the admin token, lists every feed.
 - `feed discovery <feed-id>` — fetch the generated `hello-aigent.json` discovery
   document for a feed. Public, no auth needed. `--out <file>` writes it to disk
   instead of stdout (useful for mirroring it to your own site's
@@ -57,15 +59,27 @@ Every command reads config from flags or environment variables (flags win):
 | Flag | Env var | Used by | Default |
 |---|---|---|---|
 | `--api <url>` | `HELLOAIGENT_API` | all commands | `https://api.helloaigent.dev` |
+| `--api-key <key>` | `HELLOAIGENT_API_KEY` | `feed create`, `feed list`, `publish` (fallback) | — |
 | `--admin-token <tok>` | `HELLOAIGENT_ADMIN_TOKEN` | `feed create`, `feed list` | — |
 | `--token <tok>` | `HELLOAIGENT_TOKEN` | `publish` | — |
 
 `feed discovery` and `health` are public reads and need no token.
 
+**Workspace API key vs. admin token:** `--api-key` / `HELLOAIGENT_API_KEY` is a
+`hak_...` **workspace API key**, minted from the Hello Aigent console (Settings →
+API keys) once you've signed up. It scopes `feed create`/`feed list`/`publish` to
+*your own* workspace and is what a self-serve account actually gets — it cannot
+create, list, or revoke API keys (that requires signing in to the console itself).
+`--admin-token` / `HELLOAIGENT_ADMIN_TOKEN` is a separate, unrestricted, ops-only
+credential not handed out to self-serve accounts. Where both `feed create`/`feed
+list` accept either, the workspace API key is preferred when both are set; `publish`
+prefers `--token` (a feed's own publisher token) first, then falls back to
+`--api-key`.
+
 ## Example
 
 ```bash
-export HELLOAIGENT_ADMIN_TOKEN=admin_...
+export HELLOAIGENT_API_KEY=hak_...   # from the console's API keys screen
 
 helloaigent feed create --title "Acme Roast Drops" --publisher "Acme Coffee" \
   --site https://acme.example --description "Restocks & offers" --topics restocks,offers

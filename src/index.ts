@@ -5,9 +5,13 @@
 // or their agent, can run the whole loop from a terminal with no UI.
 //
 // Config (flags win over env):
-//   --api    / HELLOAIGENT_API           API base (default https://api.helloaigent.dev)
-//   --admin-token / HELLOAIGENT_ADMIN_TOKEN   admin token — required to create/list feeds
-//   --token  / HELLOAIGENT_TOKEN          publish token (a feed's publisher token, or the admin token)
+//   --api      / HELLOAIGENT_API            API base (default https://api.helloaigent.dev)
+//   --api-key  / HELLOAIGENT_API_KEY        workspace API key (hak_...) — required to create/list
+//                                            feeds, unless using the admin token; preferred over it
+//                                            when both are set
+//   --admin-token / HELLOAIGENT_ADMIN_TOKEN admin token — alternative to --api-key (ops/dogfood only)
+//   --token    / HELLOAIGENT_TOKEN          publish token (a feed's own publisher token); falls back
+//                                            to --api-key / HELLOAIGENT_API_KEY if unset
 
 import { readFileSync } from 'node:fs';
 import { writeFileSync } from 'node:fs';
@@ -94,19 +98,23 @@ const USAGE = `Hello Aigent publisher CLI
 
 Usage:
   helloaigent feed create   --title <t> --publisher <name> --site <url> --description <d>
-                            [--topics a,b,c] [--id <slug>]   (needs admin token)
-  helloaigent feed list                                       (needs admin token)
+                            [--topics a,b,c] [--id <slug>]   (needs a workspace API key or admin token)
+  helloaigent feed list                                       (needs a workspace API key or admin token)
   helloaigent feed discovery <feed-id> [--out <file>]         (public)
   helloaigent publish       --feed <id> --type <offer|announcement|restock|content>
                             --title <t> --summary <s> (--body <md> | --body-file <path>)
-                            [--data <json>] [--action <json> ...]   (needs publish token)
+                            [--data <json>] [--action <json> ...]   (needs publish token,
+                            or a workspace API key for a feed you own)
   helloaigent health <feed-id>                                (public) discovery reachable,
                             key present, schema sanity — exits 1 if degraded
 
 Auth (flags override env):
   --api <url>            API base            (env HELLOAIGENT_API, default ${DEFAULT_API})
-  --admin-token <tok>    create/list feeds   (env HELLOAIGENT_ADMIN_TOKEN)
-  --token <tok>          publish             (env HELLOAIGENT_TOKEN)
+  --api-key <key>        workspace API key   (env HELLOAIGENT_API_KEY, a hak_... key — see
+                          "helloaigent-publisher" / the console's API keys screen; preferred
+                          over --admin-token when both are set)
+  --admin-token <tok>    admin token, ops/dogfood only (env HELLOAIGENT_ADMIN_TOKEN)
+  --token <tok>          publish             (env HELLOAIGENT_TOKEN; falls back to --api-key)
 
 Examples:
   helloaigent feed create --title "Acme Roast Drops" --publisher "Acme Coffee" \\
@@ -116,15 +124,34 @@ Examples:
     --body "# Back in stock" --data '{"sku":"ETH-YIRG"}'
 `;
 
-function adminToken(flags: Flags): string {
-  const t = str(flags, 'admin-token') ?? process.env.HELLOAIGENT_ADMIN_TOKEN;
-  if (!t) die('admin token required — pass --admin-token or set HELLOAIGENT_ADMIN_TOKEN');
-  return t;
+function apiKey(flags: Flags): string | undefined {
+  return str(flags, 'api-key') ?? process.env.HELLOAIGENT_API_KEY;
+}
+
+/**
+ * Feed create/list are "operate this workspace" calls — a workspace API key
+ * authorizes exactly what that workspace's owner can do, which includes
+ * creating and listing its own feeds. Prefer the workspace key over the
+ * global admin token when both are set, since the key is what a self-serve
+ * user can actually be handed — the admin token is a global ops credential
+ * no self-serve user is ever given.
+ */
+function consoleCredential(flags: Flags): string {
+  const key = apiKey(flags);
+  if (key) return key;
+  const admin = str(flags, 'admin-token') ?? process.env.HELLOAIGENT_ADMIN_TOKEN;
+  if (admin) return admin;
+  die(
+    'a credential is required — pass --api-key or --admin-token (or set HELLOAIGENT_API_KEY / HELLOAIGENT_ADMIN_TOKEN)',
+  );
 }
 
 function publishToken(flags: Flags): string {
-  const t = str(flags, 'token') ?? process.env.HELLOAIGENT_TOKEN;
-  if (!t) die('publish token required — pass --token or set HELLOAIGENT_TOKEN');
+  const t = str(flags, 'token') ?? process.env.HELLOAIGENT_TOKEN ?? apiKey(flags);
+  if (!t)
+    die(
+      'publish token required — pass --token/--api-key or set HELLOAIGENT_TOKEN/HELLOAIGENT_API_KEY',
+    );
   return t;
 }
 
@@ -148,7 +175,7 @@ async function feedCreate(flags: Flags): Promise<void> {
   const id = str(flags, 'id');
   if (id) body.id = id;
 
-  const out = await call('POST', `${apiBase(flags)}/v0/feeds`, adminToken(flags), body);
+  const out = await call('POST', `${apiBase(flags)}/v0/feeds`, consoleCredential(flags), body);
   process.stdout.write(`✅ feed created: ${out.feed_id}\n\n`);
   process.stdout.write(
     `  publisher token (shown once — save it now):\n    ${out.publisher_token}\n\n`,
@@ -163,7 +190,7 @@ async function feedCreate(flags: Flags): Promise<void> {
 }
 
 async function feedList(flags: Flags): Promise<void> {
-  const out = await call('GET', `${apiBase(flags)}/v0/feeds`, adminToken(flags));
+  const out = await call('GET', `${apiBase(flags)}/v0/feeds`, consoleCredential(flags));
   const feeds: any[] = out.feeds ?? [];
   if (!feeds.length) {
     process.stdout.write('no feeds yet — create one with `helloaigent feed create`\n');
