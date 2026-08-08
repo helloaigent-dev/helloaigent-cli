@@ -1,6 +1,6 @@
 {
   "name": "@helloaigent-dev/cli",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Hello Aigent publisher CLI — create feeds and publish signed updates from the terminal (or your agent).",
   "license": "MIT",
   "type": "module",
@@ -14,10 +14,10 @@
   "homepage": "https://helloaigent.dev",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/akillam/helloaigent-cli.git"
+    "url": "git+https://github.com/helloaigent-dev/helloaigent-cli.git"
   },
   "bugs": {
-    "url": "https://github.com/akillam/helloaigent-cli/issues"
+    "url": "https://github.com/helloaigent-dev/helloaigent-cli/issues"
   },
   "keywords": [
     "hello-aigent",
