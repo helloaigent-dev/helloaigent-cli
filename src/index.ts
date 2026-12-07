@@ -111,6 +111,60 @@ function storedKeyForApi(targetApi: string, feedId?: string): string | undefined
   return undefined;
 }
 
+class CliHttpError extends Error {
+  readonly method: string;
+  readonly url: string;
+  readonly status: number;
+  readonly code?: string;
+  readonly hint?: string;
+  readonly retryAfter?: string;
+  readonly provisionUrl?: string;
+  readonly upgradeUrl?: string;
+
+  constructor(opts: {
+    method: string;
+    url: string;
+    status: number;
+    message: string;
+    code?: string;
+    hint?: string;
+    retryAfter?: string;
+    provisionUrl?: string;
+    upgradeUrl?: string;
+  }) {
+    super(opts.message);
+    this.name = 'CliHttpError';
+    this.method = opts.method;
+    this.url = opts.url;
+    this.status = opts.status;
+    this.code = opts.code;
+    this.hint = opts.hint;
+    this.retryAfter = opts.retryAfter;
+    this.provisionUrl = opts.provisionUrl;
+    this.upgradeUrl = opts.upgradeUrl;
+  }
+}
+
+function formatCliError(err: unknown): string {
+  if (!(err instanceof CliHttpError)) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  const lines = [`${err.method} ${err.url} → ${err.status}: ${err.message}`];
+  if (err.hint) lines.push(`  hint: ${err.hint}`);
+  if (err.status === 401) {
+    lines.push(
+      '  auth: pass --api-key <hak_...> (or set HELLOAIGENT_API_KEY); if your provisional key expired or was rotated on claim, pass your new owner key or run `helloaigent init --force-new`.',
+    );
+  }
+  if (err.status === 402 && err.upgradeUrl) {
+    lines.push(`  upgrade: ${err.upgradeUrl}`);
+  }
+  if (err.status === 429 && err.retryAfter) {
+    lines.push(`  retry-after: ${err.retryAfter}s`);
+  }
+  return lines.join('\n');
+}
+
 async function call(
   method: string,
   url: string,
@@ -130,11 +184,33 @@ async function call(
   try {
     parsed = text ? JSON.parse(text) : {};
   } catch {
-    die(`${method} ${url} → ${res.status}, non-JSON response: ${text.slice(0, 200)}`);
+    throw new CliHttpError({
+      method,
+      url,
+      status: res.status,
+      message: `non-JSON response: ${text.slice(0, 200)}`,
+    });
   }
   if (!res.ok) {
-    const msg = parsed?.error?.message ?? JSON.stringify(parsed);
-    die(`${method} ${url} → ${res.status}: ${msg}`);
+    const errObj = parsed?.error ?? {};
+    const msg = typeof errObj.message === 'string' ? errObj.message : JSON.stringify(parsed);
+    const upgradeOpts = errObj.upgrade_options;
+    throw new CliHttpError({
+      method,
+      url,
+      status: res.status,
+      message: msg,
+      code: typeof errObj.code === 'string' ? errObj.code : undefined,
+      hint: typeof errObj.hint === 'string' ? errObj.hint : undefined,
+      retryAfter: res.headers.get('retry-after') ?? undefined,
+      provisionUrl: typeof errObj.provision_url === 'string' ? errObj.provision_url : undefined,
+      upgradeUrl:
+        typeof upgradeOpts?.checkout_url === 'string'
+          ? upgradeOpts.checkout_url
+          : typeof upgradeOpts?.console_url === 'string'
+            ? upgradeOpts.console_url
+            : undefined,
+    });
   }
   return parsed;
 }
@@ -159,6 +235,10 @@ Usage:
                             Enables Talk (inbound agent inbox + Remote MCP) for a verified feed.
   helloaigent inbox disable [--feed <id>] [--json]
   helloaigent inbox status  [--feed <id>] [--json]
+  helloaigent billing upgrade [--json]
+                            Creates a Stripe Checkout link to upgrade a claimed workspace to Pro ($49/mo).
+  helloaigent billing portal [--json]
+                            Prints the Console billing URL (managing payment methods/cancellation requires console sign-in).
   helloaigent feed create   --title <t> --publisher <name> --site <url> --description <d>
                             [--topics a,b,c] [--id <slug>]   (needs a workspace API key or admin token)
   helloaigent feed list                                       (needs a workspace API key or admin token)
@@ -294,24 +374,19 @@ async function init(flags: Flags): Promise<void> {
     discoveryUrl = `${base}/v0/feeds/${encodeURIComponent(feedId)}/discovery.json`;
     credsPath = credentialsFilePath();
     if (savedApiKey) {
-      let feedsRes: Response | null = null;
       try {
-        feedsRes = await fetch(`${base}/v0/feeds`, {
-          headers: { authorization: `Bearer ${savedApiKey}` },
-        });
-      } catch {
-        feedsRes = null;
-      }
-      if (feedsRes?.ok) {
-        const listed = (await feedsRes.json().catch(() => null)) as { feeds?: any[] } | null;
+        const listed = await call('GET', `${base}/v0/feeds`, savedApiKey);
         const match = (listed?.feeds ?? []).find((f: any) => f?.id === feedId);
         if (typeof match?.ingest_token === 'string') ingestToken = match.ingest_token;
         if (typeof match?.discovery_url === 'string') discoveryUrl = match.discovery_url;
-      } else if (feedsRes?.status === 401) {
-        die(
-          `stored API key for feed "${feedId}" is no longer valid (workspace may have been claimed or expired). ` +
-            `Pass --api-key <new_hak_key> to use your claimed workspace, or --force-new to provision a fresh provisional workspace.`,
-        );
+      } catch (err) {
+        if (err instanceof CliHttpError && err.status === 401) {
+          die(
+            `stored API key for feed "${feedId}" is no longer valid (workspace may have been claimed or expired). ` +
+              `Pass --api-key <new_hak_key> to use your claimed workspace, or --force-new to provision a fresh provisional workspace.`,
+          );
+        }
+        // Network or transient upstream error — fall through to discovery GET below.
       }
     }
   } else if (existingKey || adminToken) {
@@ -421,8 +496,8 @@ async function init(flags: Flags): Promise<void> {
               : null,
             'Add head_tags into your site layout <head>',
             'Deploy your site',
-            `npx @helloaigent-dev/cli@0.2.2 verify --feed ${feedId}`,
-            `npx @helloaigent-dev/cli@0.2.2 inbox enable --feed ${feedId}`,
+            `npx @helloaigent-dev/cli@0.2.3 verify --feed ${feedId}`,
+            `npx @helloaigent-dev/cli@0.2.3 inbox enable --feed ${feedId}`,
             claimUrl ? `Hand claim_url to the site owner: ${claimUrl}` : null,
           ].filter(Boolean),
         },
@@ -612,7 +687,7 @@ async function verify(flags: Flags): Promise<void> {
     `  ${llmsCheck.ok ? '✓' : '✗'} llms_txt — ${llmsCheck.detail} (${llmsCheck.url})\n`,
   );
   process.stdout.write(
-    `\n  site: ${report.site_url}\n  checked at: ${report.checked_at}${report.cached ? ' (cached — up to 60s)' : ''}\n`,
+    `\n  site: ${report.site_url}\n  checked at: ${report.checked_at}${report.verified ? '\n  status: domain verified (unverified caps lifted; provisional 7-day expiry cleared)' : ''}\n`,
   );
 
   if (!allOk) process.exitCode = 1;
@@ -668,6 +743,48 @@ async function inbox(flags: Flags, sub: string | undefined): Promise<void> {
   if (out.webhook_secret) {
     process.stdout.write(`  webhook_secret (shown once — save now):\n    ${out.webhook_secret}\n`);
   }
+}
+
+async function billing(flags: Flags, sub: string | undefined): Promise<void> {
+  if (sub !== 'upgrade' && sub !== 'portal') {
+    die(`unknown billing subcommand: ${sub ?? '(none)'} — expected upgrade or portal`);
+  }
+  const base = apiBase(flags);
+  if (sub === 'portal') {
+    const consoleUrl = `${base}/console/#usage`;
+    const payload = {
+      console_url: consoleUrl,
+      requires_sign_in: true,
+      message:
+        'Managing payment methods, viewing invoices, and canceling a subscription require signing in to the Hello Aigent console (API keys cannot open the Stripe Customer Portal).',
+    };
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+      return;
+    }
+    process.stdout.write(`Manage billing in the Hello Aigent console (requires sign-in):\n`);
+    process.stdout.write(`  ${consoleUrl}\n`);
+    return;
+  }
+
+  // Prefer permanent workspace hak_ key over admin token (billing endpoints reject admin tokens).
+  const token = explicitApiKey(flags) ?? storedKeyForApi(base);
+  if (!token) {
+    die(
+      'a workspace API key (hak_...) is required for billing upgrade — pass --api-key, set HELLOAIGENT_API_KEY, or run `helloaigent init` and claim your workspace',
+    );
+  }
+  const out = await call('POST', `${base}/v0/billing/checkout`, token, {});
+  if (flags.json) {
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    return;
+  }
+  process.stdout.write(`Pro ($${out.price_monthly_usd ?? 49}/mo) Stripe Checkout link:\n`);
+  process.stdout.write(`  ${out.checkout_url}\n`);
+  if (out.expires_at) process.stdout.write(`  expires: ${out.expires_at}\n`);
+  process.stdout.write(
+    `\nOpen the link above to complete checkout. Your workspace upgrades to Pro automatically once Stripe confirms payment.\n`,
+  );
 }
 
 async function feedCreate(flags: Flags): Promise<void> {
@@ -823,6 +940,7 @@ async function main(): Promise<void> {
   if (cmd === 'init') return init(flags);
   if (cmd === 'verify') return verify(flags);
   if (cmd === 'inbox') return inbox(flags, sub);
+  if (cmd === 'billing') return billing(flags, sub);
   if (cmd === 'feed') {
     if (sub === 'create') return feedCreate(flags);
     if (sub === 'list') return feedList(flags);
@@ -835,4 +953,4 @@ async function main(): Promise<void> {
   die(`unknown command: ${cmd} — see \`helloaigent help\``);
 }
 
-main().catch((err) => die(err instanceof Error ? err.message : String(err)));
+main().catch((err) => die(formatCliError(err)));

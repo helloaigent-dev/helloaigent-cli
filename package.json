@@ -1,6 +1,6 @@
 {
   "name": "@helloaigent-dev/cli",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Hello Aigent publisher CLI — provision sites, scaffold discovery/llms.txt/telemetry, verify, enable inbox, and publish signed updates.",
   "license": "MIT",
   "type": "module",

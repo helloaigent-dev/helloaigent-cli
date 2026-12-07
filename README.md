@@ -31,6 +31,8 @@ helloaigent verify        [--feed <id>] [--site <url>] [--json]
 helloaigent inbox enable  [--feed <id>] [--webhook-url <url>] [--alert-email <email>] [--json]
 helloaigent inbox disable [--feed <id>] [--json]
 helloaigent inbox status  [--feed <id>] [--json]
+helloaigent billing upgrade [--json]
+helloaigent billing portal [--json]
 helloaigent feed create   --title <t> --publisher <name> --site <url> --description <d>
                           [--topics a,b,c] [--id <slug>]   (needs a workspace API key or admin token)
 helloaigent feed list                                       (needs a workspace API key or admin token)
@@ -47,6 +49,8 @@ helloaigent help                                             (also: no args, or 
 - `init` — zero-login setup for a site repo. Calls `POST /v0/provision` (or `POST /v0/feeds` if `--api-key` / `HELLOAIGENT_API_KEY` is already set), saves credentials to `~/.config/helloaigent/credentials.json` (`0600`, never into git), writes `<public-dir>/.well-known/hello-aigent.json` and `<public-dir>/llms.txt`, and writes stack-specific edge telemetry middleware (never overwriting an existing middleware file — prints the snippet to merge instead). Outputs the `<head>` tags and single-use `claim_url` for the site owner.
 - `verify` — calls `POST /v0/feeds/:id/verify-site` and checks `<site>/llms.txt` reachability. Exits with status 1 if any check fails.
 - `inbox enable | disable | status` — enables/disables Talk (inbound agent inbox + Remote MCP) for a verified feed.
+- `billing upgrade` — creates a Stripe Checkout URL to upgrade a claimed workspace to Pro ($49/mo) using a permanent workspace API key (`hak_...`).
+- `billing portal` — prints the Console Usage & Billing URL (managing payment methods, invoices, or canceling requires signing in to the console).
 
 - `feed create` — mint a feed + Ed25519 keypair + publisher token. The publisher
   token is shown **once** in the response — save it immediately.
