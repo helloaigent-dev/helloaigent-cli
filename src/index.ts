@@ -1,22 +1,35 @@
 #!/usr/bin/env node
 // Hello Aigent publisher CLI. A thin, dependency-free wrapper over the /v0
-// publisher API (POST /v0/feeds, GET /v0/feeds, GET .../discovery.json,
-// POST /v0/publish) — the same calls the thin UI makes. Built so a publisher,
-// or their agent, can run the whole loop from a terminal with no UI.
+// publisher API (POST /v0/provision, POST /v0/feeds, GET /v0/feeds,
+// GET .../discovery.json, POST .../verify-site, PATCH .../inbox-config,
+// POST /v0/publish, GET .../health). Built so a publisher — or their coding
+// agent — can set up and run the whole loop from a terminal with no UI.
 //
-// Config (flags win over env):
-//   --api      / HELLOAIGENT_API            API base (default https://api.helloaigent.dev)
-//   --api-key  / HELLOAIGENT_API_KEY        workspace API key (hak_...) — required to create/list
-//                                            feeds, unless using the admin token; preferred over it
-//                                            when both are set
-//   --admin-token / HELLOAIGENT_ADMIN_TOKEN admin token — alternative to --api-key (ops/dogfood only)
-//   --token    / HELLOAIGENT_TOKEN          publish token (a feed's own publisher token); falls back
-//                                            to --api-key / HELLOAIGENT_API_KEY if unset
+// Config (flags win over env, then ~/.config/helloaigent/credentials.json):
+//   --api         / HELLOAIGENT_API          API base (default https://api.helloaigent.dev)
+//   --api-key     / HELLOAIGENT_API_KEY      workspace API key (hak_...) — preferred over admin token
+//   --admin-token / HELLOAIGENT_ADMIN_TOKEN  admin token — alternative to --api-key (ops/dogfood only)
+//   --token       / HELLOAIGENT_TOKEN        publish token (a feed's own publisher token); falls back
+//                                            to --api-key / HELLOAIGENT_API_KEY / stored credentials
 
-import { readFileSync } from 'node:fs';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { relative } from 'node:path';
+import {
+  credentialsFilePath,
+  detectStack,
+  findStoredFeedBySite,
+  loadLocalCredentials,
+  resolveSafePublicDir,
+  sanitizeFeedId,
+  saveLocalCredentials,
+  scaffoldSiteFiles,
+  validateApiOrigin,
+  type StackKind,
+  type StoredFeedCredential,
+} from './initLogic.js';
 
 const DEFAULT_API = 'https://api.helloaigent.dev';
+const VALID_STACKS = new Set(['auto', 'nextjs', 'cloudflare-pages', 'cloudflare-worker', 'static']);
 
 type Flags = Record<string, string | boolean | string[]>;
 
@@ -62,8 +75,40 @@ function die(message: string): never {
   process.exit(1);
 }
 
-function apiBase(flags: Flags): string {
-  return (str(flags, 'api') ?? process.env.HELLOAIGENT_API ?? DEFAULT_API).replace(/\/$/, '');
+function normalizeOrigin(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+function getStoredEntry(feedId?: string): StoredFeedCredential | undefined {
+  const creds = loadLocalCredentials();
+  const key = feedId ?? creds.default_feed;
+  return key ? creds.feeds[key] : undefined;
+}
+
+function apiBase(flags: Flags, feedId?: string): string {
+  const explicit = str(flags, 'api') ?? process.env.HELLOAIGENT_API;
+  if (explicit) return normalizeOrigin(explicit);
+  const stored = getStoredEntry(feedId);
+  if (stored?.api) return normalizeOrigin(stored.api);
+  return DEFAULT_API;
+}
+
+function storedKeyForApi(targetApi: string, feedId?: string): string | undefined {
+  const creds = loadLocalCredentials();
+  const normalizedTarget = normalizeOrigin(targetApi);
+  // First try exact feed entry (or default_feed).
+  const preferredKey = feedId ?? creds.default_feed;
+  const preferred = preferredKey ? creds.feeds[preferredKey] : undefined;
+  if (preferred?.api_key && normalizeOrigin(preferred.api) === normalizedTarget) {
+    return preferred.api_key;
+  }
+  // Fallback: another feed in the same workspace stored for the exact same API origin.
+  for (const entry of Object.values(creds.feeds)) {
+    if (entry?.api_key && normalizeOrigin(entry.api) === normalizedTarget) {
+      return entry.api_key;
+    }
+  }
+  return undefined;
 }
 
 async function call(
@@ -97,6 +142,23 @@ async function call(
 const USAGE = `Hello Aigent publisher CLI
 
 Usage:
+  helloaigent init          --site <url> --title <t> --publisher <name> --description <d>
+                            [--topics a,b,c] [--id <slug>]
+                            [--stack auto|nextjs|cloudflare-pages|cloudflare-worker|static]
+                            [--public-dir <dir>] [--force] [--force-new] [--json]
+                            Zero-login setup: provisions a workspace (or reuses an existing
+                            local feed for the same --site, or uses --api-key), saves
+                            credentials to ~/.config/helloaigent/credentials.json (0600),
+                            writes /.well-known/hello-aigent.json + /llms.txt + edge telemetry
+                            middleware (never overwriting existing customer files), and outputs
+                            <head> tags + claim URL.
+  helloaigent verify        [--feed <id>] [--site <url>] [--json]
+                            Verifies /.well-known/hello-aigent.json + <head> tag + /llms.txt
+                            reachability on the live site (exits 1 if any check fails).
+  helloaigent inbox enable  [--feed <id>] [--webhook-url <url>] [--alert-email <email>] [--json]
+                            Enables Talk (inbound agent inbox + Remote MCP) for a verified feed.
+  helloaigent inbox disable [--feed <id>] [--json]
+  helloaigent inbox status  [--feed <id>] [--json]
   helloaigent feed create   --title <t> --publisher <name> --site <url> --description <d>
                             [--topics a,b,c] [--id <slug>]   (needs a workspace API key or admin token)
   helloaigent feed list                                       (needs a workspace API key or admin token)
@@ -108,51 +170,504 @@ Usage:
   helloaigent health <feed-id>                                (public) discovery reachable,
                             key present, schema sanity — exits 1 if degraded
 
-Auth (flags override env):
+Auth (flags override env, then ~/.config/helloaigent/credentials.json):
   --api <url>            API base            (env HELLOAIGENT_API, default ${DEFAULT_API})
-  --api-key <key>        workspace API key   (env HELLOAIGENT_API_KEY, a hak_... key — see
-                          "helloaigent-publisher" / the console's API keys screen; preferred
-                          over --admin-token when both are set)
+  --api-key <key>        workspace API key   (env HELLOAIGENT_API_KEY, a hak_... key)
   --admin-token <tok>    admin token, ops/dogfood only (env HELLOAIGENT_ADMIN_TOKEN)
   --token <tok>          publish             (env HELLOAIGENT_TOKEN; falls back to --api-key)
 
 Examples:
-  helloaigent feed create --title "Acme Roast Drops" --publisher "Acme Coffee" \\
-    --site https://acme.example --description "Restocks & offers" --topics restocks,offers
+  helloaigent init --site https://acme.example --title "Acme Roast Drops" \\
+    --publisher "Acme Coffee" --description "Restocks & offers" --topics restocks,offers
+  helloaigent verify
+  helloaigent inbox enable
   helloaigent publish --feed acme-roast-drops --type restock \\
     --title "Yirgacheffe back in stock" --summary "Agent-exclusive early access" \\
     --body "# Back in stock" --data '{"sku":"ETH-YIRG"}'
 `;
 
-function apiKey(flags: Flags): string | undefined {
+function explicitApiKey(flags: Flags): string | undefined {
   return str(flags, 'api-key') ?? process.env.HELLOAIGENT_API_KEY;
 }
 
-/**
- * Feed create/list are "operate this workspace" calls — a workspace API key
- * authorizes exactly what that workspace's owner can do, which includes
- * creating and listing its own feeds. Prefer the workspace key over the
- * global admin token when both are set, since the key is what a self-serve
- * user can actually be handed — the admin token is a global ops credential
- * no self-serve user is ever given.
- */
-function consoleCredential(flags: Flags): string {
-  const key = apiKey(flags);
+function consoleCredential(flags: Flags, targetApi: string, feedId?: string): string {
+  const key = explicitApiKey(flags);
   if (key) return key;
   const admin = str(flags, 'admin-token') ?? process.env.HELLOAIGENT_ADMIN_TOKEN;
   if (admin) return admin;
+  const saved = storedKeyForApi(targetApi, feedId);
+  if (saved) return saved;
   die(
-    'a credential is required — pass --api-key or --admin-token (or set HELLOAIGENT_API_KEY / HELLOAIGENT_ADMIN_TOKEN)',
+    'a credential is required — run `helloaigent init`, or pass --api-key / --admin-token (or set HELLOAIGENT_API_KEY)',
   );
 }
 
-function publishToken(flags: Flags): string {
-  const t = str(flags, 'token') ?? process.env.HELLOAIGENT_TOKEN ?? apiKey(flags);
-  if (!t)
+function publishToken(flags: Flags, targetApi: string, feedId?: string): string {
+  const t =
+    str(flags, 'token') ??
+    process.env.HELLOAIGENT_TOKEN ??
+    explicitApiKey(flags) ??
+    storedKeyForApi(targetApi, feedId);
+  if (!t) {
     die(
-      'publish token required — pass --token/--api-key or set HELLOAIGENT_TOKEN/HELLOAIGENT_API_KEY',
+      'publish token required — pass --token/--api-key, set HELLOAIGENT_TOKEN/HELLOAIGENT_API_KEY, or run `helloaigent init`',
     );
+  }
   return t;
+}
+
+function extractFeedField(out: any, key: string): string | undefined {
+  if (out?.feed && typeof out.feed === 'object' && typeof out.feed[key] === 'string') {
+    return out.feed[key];
+  }
+  if (typeof out?.[key] === 'string') {
+    return out[key];
+  }
+  return undefined;
+}
+
+async function init(flags: Flags): Promise<void> {
+  const site = str(flags, 'site') ?? die('--site is required (e.g. https://yoursite.example)');
+  const title = str(flags, 'title') ?? die('--title is required');
+  const publisher = str(flags, 'publisher') ?? die('--publisher is required');
+  const description = str(flags, 'description') ?? die('--description is required');
+  const stackArg = str(flags, 'stack') ?? 'auto';
+  if (!VALID_STACKS.has(stackArg)) {
+    die(`--stack must be one of: ${[...VALID_STACKS].join(', ')}`);
+  }
+
+  const base = validateApiOrigin(str(flags, 'api') ?? process.env.HELLOAIGENT_API ?? DEFAULT_API);
+  const cwd = process.cwd();
+  const stack: StackKind = stackArg === 'auto' ? detectStack(cwd) : (stackArg as StackKind);
+  const publicDirArg = str(flags, 'public-dir');
+  // Validate path containment before making any network calls.
+  resolveSafePublicDir(cwd, stack, publicDirArg);
+
+  const topicsRaw = str(flags, 'topics');
+  const topics = topicsRaw
+    ? topicsRaw
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean)
+    : undefined;
+  const id = str(flags, 'id');
+  const force = Boolean(flags.force);
+  const forceNew = Boolean(flags['force-new']);
+
+  const body: Record<string, unknown> = {
+    publisher_name: publisher,
+    publisher_site: site,
+    title,
+    description,
+  };
+  if (topics?.length) body.topics = topics;
+  if (id) body.id = id;
+
+  const existingKey = explicitApiKey(flags);
+  const adminToken = str(flags, 'admin-token') ?? process.env.HELLOAIGENT_ADMIN_TOKEN;
+
+  let provisioned = false;
+  let reused = false;
+  let feedId: string;
+  let workspaceId: string | undefined;
+  let discoveryUrl: string;
+  let ingestToken = '';
+  let claimUrl: string | undefined;
+  let savedApiKey: string | undefined = existingKey;
+  let credsPath: string;
+
+  // S2: idempotency — if local credentials already hold a feed for the same API
+  // origin + site origin (and caller did not pass --force-new or an explicit key),
+  // reuse it instead of minting an orphan provisional workspace.
+  const localCreds = loadLocalCredentials();
+  const existingLocal =
+    !existingKey && !adminToken && !forceNew
+      ? findStoredFeedBySite(localCreds, base, site)
+      : undefined;
+
+  if (existingLocal && (!id || existingLocal.feed_id === id)) {
+    reused = true;
+    feedId = sanitizeFeedId(existingLocal.feed_id);
+    workspaceId = existingLocal.workspace_id;
+    claimUrl = existingLocal.claim_url;
+    savedApiKey = existingLocal.api_key;
+    discoveryUrl = `${base}/v0/feeds/${encodeURIComponent(feedId)}/discovery.json`;
+    credsPath = credentialsFilePath();
+    if (savedApiKey) {
+      let feedsRes: Response | null = null;
+      try {
+        feedsRes = await fetch(`${base}/v0/feeds`, {
+          headers: { authorization: `Bearer ${savedApiKey}` },
+        });
+      } catch {
+        feedsRes = null;
+      }
+      if (feedsRes?.ok) {
+        const listed = (await feedsRes.json().catch(() => null)) as { feeds?: any[] } | null;
+        const match = (listed?.feeds ?? []).find((f: any) => f?.id === feedId);
+        if (typeof match?.ingest_token === 'string') ingestToken = match.ingest_token;
+        if (typeof match?.discovery_url === 'string') discoveryUrl = match.discovery_url;
+      } else if (feedsRes?.status === 401) {
+        die(
+          `stored API key for feed "${feedId}" is no longer valid (workspace may have been claimed or expired). ` +
+            `Pass --api-key <new_hak_key> to use your claimed workspace, or --force-new to provision a fresh provisional workspace.`,
+        );
+      }
+    }
+  } else if (existingKey || adminToken) {
+    const out = await call('POST', `${base}/v0/feeds`, existingKey ?? adminToken, body);
+    const rawId = extractFeedField(out, 'feed_id') ?? extractFeedField(out, 'id');
+    const rawDiscovery = extractFeedField(out, 'discovery_url');
+    if (!rawId || !rawDiscovery) {
+      die('unexpected /v0/feeds response: missing feed_id or discovery_url');
+    }
+    feedId = sanitizeFeedId(rawId);
+    discoveryUrl = rawDiscovery;
+    ingestToken = extractFeedField(out, 'ingest_token') ?? '';
+    credsPath = saveLocalCredentials({
+      feed_id: feedId,
+      api: base,
+      api_key: savedApiKey,
+      workspace_id: workspaceId,
+      publisher_site: site,
+      claim_url: claimUrl,
+      saved_at: new Date().toISOString(),
+    });
+  } else {
+    const out = await call('POST', `${base}/v0/provision`, undefined, body);
+    // M1 fix: POST /v0/provision returns feed fields nested under `out.feed`
+    // (`feed.id`, `feed.discovery_url`, `feed.ingest_token`).
+    const rawId = extractFeedField(out, 'id') ?? extractFeedField(out, 'feed_id');
+    const rawDiscovery = extractFeedField(out, 'discovery_url');
+    if (!rawId || !rawDiscovery) {
+      die('unexpected /v0/provision response: missing feed.id or feed.discovery_url');
+    }
+    provisioned = true;
+    feedId = sanitizeFeedId(rawId);
+    workspaceId = typeof out.workspace_id === 'string' ? out.workspace_id : undefined;
+    discoveryUrl = rawDiscovery;
+    ingestToken = extractFeedField(out, 'ingest_token') ?? '';
+    claimUrl = typeof out.claim_url === 'string' ? out.claim_url : undefined;
+    savedApiKey = typeof out.api_key === 'string' ? out.api_key : undefined;
+    credsPath = saveLocalCredentials({
+      feed_id: feedId,
+      api: base,
+      api_key: savedApiKey,
+      workspace_id: workspaceId,
+      publisher_site: site,
+      claim_url: claimUrl,
+      saved_at: new Date().toISOString(),
+    });
+  }
+
+  const discoveryDoc = (await call('GET', discoveryUrl, undefined)) as Record<string, unknown>;
+  const scaffold = scaffoldSiteFiles({
+    cwd,
+    stack,
+    publicDirArg,
+    apiBase: base,
+    feedId,
+    publisherName: publisher,
+    title,
+    site,
+    description,
+    discoveryDoc,
+    ingestToken,
+    force,
+  });
+
+  const rel = (p: string | null) => (p ? relative(cwd, p) || '.' : null);
+
+  if (flags.json) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          provisioned,
+          reused,
+          feed_id: feedId,
+          workspace_id: workspaceId ?? null,
+          api: base,
+          api_key_saved_to: credsPath,
+          claim_url: claimUrl ?? null,
+          discovery_url: discoveryUrl,
+          ingest_token: ingestToken,
+          stack: scaffold.stack,
+          files: {
+            well_known: rel(scaffold.wellKnownPath),
+            well_known_written: scaffold.wellKnownWritten,
+            well_known_merge_required: scaffold.wellKnownMergeRequired,
+            llms_txt: rel(scaffold.llmsTxtPath),
+            llms_txt_written: scaffold.llmsTxtWritten,
+            llms_txt_merge_required: scaffold.llmsTxtMergeRequired,
+            middleware: rel(scaffold.middlewarePath),
+            middleware_written: scaffold.middlewareWritten,
+            merge_required: scaffold.mergeRequired,
+          },
+          well_known_snippet: scaffold.wellKnownMergeRequired
+            ? scaffold.wellKnownSnippet
+            : undefined,
+          llms_txt_snippet: scaffold.llmsTxtMergeRequired ? scaffold.llmsTxtSnippet : undefined,
+          middleware_snippet: scaffold.middlewareSnippet,
+          head_tags: scaffold.headTags,
+          next_steps: [
+            scaffold.wellKnownMergeRequired
+              ? `Review/update ${rel(scaffold.wellKnownPath)} with well_known_snippet (or pass --force)`
+              : null,
+            scaffold.llmsTxtMergeRequired
+              ? `Merge llms_txt_snippet into existing ${rel(scaffold.llmsTxtPath)} (or pass --force)`
+              : null,
+            scaffold.mergeRequired
+              ? `Merge the telemetry middleware snippet into ${rel(scaffold.middlewarePath)}`
+              : null,
+            'Add head_tags into your site layout <head>',
+            'Deploy your site',
+            `npx @helloaigent-dev/cli@0.2.2 verify --feed ${feedId}`,
+            `npx @helloaigent-dev/cli@0.2.2 inbox enable --feed ${feedId}`,
+            claimUrl ? `Hand claim_url to the site owner: ${claimUrl}` : null,
+          ].filter(Boolean),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    return;
+  }
+
+  const actionLabel = reused
+    ? 'reused existing local feed & refreshed scaffold:'
+    : provisioned
+      ? 'provisioned workspace & scaffolded feed:'
+      : 'scaffolded feed:';
+  process.stdout.write(`✅ ${actionLabel} ${feedId}\n`);
+  if (reused) {
+    process.stdout.write(
+      `   (pass --force-new if you intentionally want to provision a brand-new workspace)\n`,
+    );
+  }
+  process.stdout.write('\n');
+  process.stdout.write(`  stack detected:  ${scaffold.stack}\n`);
+  process.stdout.write(
+    `  discovery file:  ${rel(scaffold.wellKnownPath)}${scaffold.wellKnownMergeRequired ? ' ALREADY EXISTS for another feed — untouched (pass --force to replace)' : ''}\n`,
+  );
+  process.stdout.write(
+    `  llms.txt:        ${rel(scaffold.llmsTxtPath)}${scaffold.llmsTxtMergeRequired ? ' ALREADY EXISTS — untouched (merge snippet below or pass --force)' : ''}\n`,
+  );
+  if (scaffold.middlewareWritten) {
+    process.stdout.write(`  middleware:      ${rel(scaffold.middlewarePath)} (created)\n`);
+  } else if (scaffold.mergeRequired) {
+    process.stdout.write(
+      `  middleware:      ${rel(scaffold.middlewarePath)} ALREADY EXISTS — untouched (merge snippet below)\n`,
+    );
+  } else {
+    process.stdout.write(`  middleware:      skipped for static stack (optional snippet below)\n`);
+  }
+  process.stdout.write(`  credentials:     ${credsPath} (0600 — outside git)\n\n`);
+
+  process.stdout.write(`Add these tags to your shared layout <head>:\n${scaffold.headTags}\n\n`);
+
+  if (scaffold.llmsTxtMergeRequired) {
+    process.stdout.write(
+      `Merge this section into ${rel(scaffold.llmsTxtPath)}:\n\n${scaffold.llmsTxtSnippet}\n`,
+    );
+  }
+
+  if (scaffold.wellKnownMergeRequired) {
+    process.stdout.write(
+      `Discovery document for ${rel(scaffold.wellKnownPath)}:\n\n${scaffold.wellKnownSnippet}\n`,
+    );
+  }
+
+  if (scaffold.mergeRequired || !scaffold.middlewareWritten) {
+    process.stdout.write(
+      `${scaffold.mergeRequired ? `Merge this edge telemetry snippet into ${rel(scaffold.middlewarePath)}` : 'Optional edge telemetry middleware snippet'}:\n\n${scaffold.middlewareSnippet}\n`,
+    );
+  }
+
+  if (claimUrl) {
+    process.stdout.write(
+      `Claim URL (hand this link to the site owner — single-use, attaches workspace to their account):\n  ${claimUrl}\n\n`,
+    );
+  }
+
+  process.stdout.write(`Next steps after deploying your site:\n`);
+  process.stdout.write(`  1. helloaigent verify --feed ${feedId}\n`);
+  process.stdout.write(`  2. helloaigent inbox enable --feed ${feedId}\n`);
+}
+
+async function checkLlmsTxt(
+  siteUrl: string,
+): Promise<{ ok: boolean; url: string; detail: string }> {
+  const cleanSite = siteUrl.replace(/\/+$/, '');
+  const llmsUrl = `${cleanSite}/llms.txt`;
+  try {
+    const res = await fetch(llmsUrl, {
+      redirect: 'follow',
+      headers: { accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
+    });
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    const body = await res.text();
+    if (!res.ok) {
+      return { ok: false, url: llmsUrl, detail: `HTTP ${res.status}` };
+    }
+    const trimmed = body.replace(/^\uFEFF/, '').trim();
+    if (!trimmed) {
+      return { ok: false, url: llmsUrl, detail: 'empty response body' };
+    }
+    const looksHtml =
+      contentType.includes('text/html') ||
+      /^<!doctype html/i.test(trimmed) ||
+      /^<html[\s>]/i.test(trimmed) ||
+      /<(head|body|script|meta|div)\b/i.test(trimmed.slice(0, 512));
+    if (looksHtml) {
+      return {
+        ok: false,
+        url: llmsUrl,
+        detail: 'returned HTML instead of Markdown/text (SPA fallback or missing file)',
+      };
+    }
+    const looksJson =
+      contentType.includes('application/json') ||
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'));
+    if (looksJson) {
+      return {
+        ok: false,
+        url: llmsUrl,
+        detail: 'returned JSON instead of Markdown/text',
+      };
+    }
+    if (!/^#\s+\S/m.test(trimmed)) {
+      return {
+        ok: false,
+        url: llmsUrl,
+        detail: 'missing Markdown heading (`# ...`) — verify /llms.txt is serving real content',
+      };
+    }
+    return {
+      ok: true,
+      url: llmsUrl,
+      detail: `HTTP 200 (${trimmed.length} bytes)`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      url: llmsUrl,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function verify(flags: Flags): Promise<void> {
+  const creds = loadLocalCredentials();
+  const feedId = str(flags, 'feed') ?? creds.default_feed;
+  if (!feedId) {
+    die('provide --feed <id> (or run `helloaigent init` first so a default feed is saved)');
+  }
+  const base = apiBase(flags, feedId);
+  const token = consoleCredential(flags, base, feedId);
+  const siteOverride = str(flags, 'site');
+
+  const body: Record<string, unknown> = {};
+  if (siteOverride) body.site_url = siteOverride;
+
+  const report = await call(
+    'POST',
+    `${base}/v0/feeds/${encodeURIComponent(feedId)}/verify-site`,
+    token,
+    body,
+  );
+  const targetSite = String(
+    siteOverride ?? report.site_url ?? creds.feeds[feedId]?.publisher_site ?? '',
+  );
+  const llmsCheck = targetSite
+    ? await checkLlmsTxt(targetSite)
+    : { ok: false, url: '/llms.txt', detail: 'missing site_url' };
+
+  const allOk = report.status === 'installed' && llmsCheck.ok;
+
+  if (flags.json) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          ok: allOk,
+          feed: feedId,
+          verify_site: report,
+          llms_txt: llmsCheck,
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    if (!allOk) process.exitCode = 1;
+    return;
+  }
+
+  const icon = allOk ? '✅' : '⚠️ ';
+  process.stdout.write(`${icon} ${feedId}: ${allOk ? 'verified' : report.status}\n\n`);
+  for (const [name, chk] of Object.entries<{ ok: boolean; detail?: string }>(report.checks ?? {})) {
+    const mark = chk.ok ? '✓' : '✗';
+    process.stdout.write(`  ${mark} ${name}${chk.detail ? ` — ${chk.detail}` : ''}\n`);
+  }
+  process.stdout.write(
+    `  ${llmsCheck.ok ? '✓' : '✗'} llms_txt — ${llmsCheck.detail} (${llmsCheck.url})\n`,
+  );
+  process.stdout.write(
+    `\n  site: ${report.site_url}\n  checked at: ${report.checked_at}${report.cached ? ' (cached — up to 60s)' : ''}\n`,
+  );
+
+  if (!allOk) process.exitCode = 1;
+}
+
+async function inbox(flags: Flags, sub: string | undefined): Promise<void> {
+  const creds = loadLocalCredentials();
+  const feedId = str(flags, 'feed') ?? creds.default_feed;
+  if (!feedId) {
+    die('provide --feed <id> (or run `helloaigent init` first so a default feed is saved)');
+  }
+  const base = apiBase(flags, feedId);
+  const token = consoleCredential(flags, base, feedId);
+  const url = `${base}/v0/feeds/${encodeURIComponent(feedId)}/inbox-config`;
+
+  if (sub === 'status') {
+    const out = await call('GET', url, token);
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+      return;
+    }
+    process.stdout.write(
+      `inbox for ${feedId}: ${out.enabled ? 'enabled' : 'disabled'} (active: ${Boolean(out.active)})\n`,
+    );
+    if (out.mcp_url) process.stdout.write(`  mcp_url:           ${out.mcp_url}\n`);
+    if (out.conversations_url)
+      process.stdout.write(`  conversations_url: ${out.conversations_url}\n`);
+    return;
+  }
+
+  if (sub !== 'enable' && sub !== 'disable') {
+    die(`unknown inbox subcommand: ${sub ?? '(none)'} — expected enable, disable, or status`);
+  }
+
+  const body: Record<string, unknown> = { enabled: sub === 'enable' };
+  const webhookUrl = str(flags, 'webhook-url');
+  if (webhookUrl !== undefined) body.webhook_url = webhookUrl;
+  const alertEmail = str(flags, 'alert-email');
+  if (alertEmail !== undefined) body.alert_email = alertEmail;
+
+  const out = await call('PATCH', url, token, body);
+  if (flags.json) {
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    return;
+  }
+  process.stdout.write(`✅ inbox ${sub === 'enable' ? 'enabled' : 'disabled'} for ${feedId}\n`);
+  if (out.conversations_url) {
+    process.stdout.write(`  conversations_url: ${out.conversations_url}\n`);
+  }
+  if (out.mcp_url) {
+    process.stdout.write(`  mcp_url:           ${out.mcp_url}\n`);
+  }
+  if (out.webhook_secret) {
+    process.stdout.write(`  webhook_secret (shown once — save now):\n    ${out.webhook_secret}\n`);
+  }
 }
 
 async function feedCreate(flags: Flags): Promise<void> {
@@ -175,7 +690,8 @@ async function feedCreate(flags: Flags): Promise<void> {
   const id = str(flags, 'id');
   if (id) body.id = id;
 
-  const out = await call('POST', `${apiBase(flags)}/v0/feeds`, consoleCredential(flags), body);
+  const base = apiBase(flags);
+  const out = await call('POST', `${base}/v0/feeds`, consoleCredential(flags, base), body);
   process.stdout.write(`✅ feed created: ${out.feed_id}\n\n`);
   process.stdout.write(
     `  publisher token (shown once — save it now):\n    ${out.publisher_token}\n\n`,
@@ -190,7 +706,8 @@ async function feedCreate(flags: Flags): Promise<void> {
 }
 
 async function feedList(flags: Flags): Promise<void> {
-  const out = await call('GET', `${apiBase(flags)}/v0/feeds`, consoleCredential(flags));
+  const base = apiBase(flags);
+  const out = await call('GET', `${base}/v0/feeds`, consoleCredential(flags, base));
   const feeds: any[] = out.feeds ?? [];
   if (!feeds.length) {
     process.stdout.write('no feeds yet — create one with `helloaigent feed create`\n');
@@ -205,7 +722,11 @@ async function feedList(flags: Flags): Promise<void> {
 
 async function feedDiscovery(flags: Flags, feedId: string | undefined): Promise<void> {
   if (!feedId) die('usage: helloaigent feed discovery <feed-id> [--out <file>]');
-  const out = await call('GET', `${apiBase(flags)}/v0/feeds/${feedId}/discovery.json`, undefined);
+  const out = await call(
+    'GET',
+    `${apiBase(flags, feedId)}/v0/feeds/${encodeURIComponent(feedId)}/discovery.json`,
+    undefined,
+  );
   const json = JSON.stringify(out, null, 2);
   const file = str(flags, 'out');
   if (file) {
@@ -219,7 +740,8 @@ async function feedDiscovery(flags: Flags, feedId: string | undefined): Promise<
 }
 
 async function publish(flags: Flags): Promise<void> {
-  const feed = str(flags, 'feed') ?? die('--feed is required');
+  const creds = loadLocalCredentials();
+  const feed = str(flags, 'feed') ?? creds.default_feed ?? die('--feed is required');
   const type = str(flags, 'type') ?? die('--type is required (offer|announcement|restock|content)');
   const title = str(flags, 'title') ?? die('--title is required');
   const summary = str(flags, 'summary') ?? die('--summary is required');
@@ -251,7 +773,8 @@ async function publish(flags: Flags): Promise<void> {
     }
   });
 
-  const out = await call('POST', `${apiBase(flags)}/v0/publish`, publishToken(flags), {
+  const base = apiBase(flags, feed);
+  const out = await call('POST', `${base}/v0/publish`, publishToken(flags, base, feed), {
     feed,
     type,
     title,
@@ -265,7 +788,7 @@ async function publish(flags: Flags): Promise<void> {
 
 async function health(flags: Flags, feedId: string | undefined): Promise<void> {
   if (!feedId) die('usage: helloaigent health <feed-id>');
-  const url = `${apiBase(flags)}/v0/feeds/${feedId}/health`;
+  const url = `${apiBase(flags, feedId)}/v0/feeds/${encodeURIComponent(feedId)}/health`;
   const res = await fetch(url);
   const text = await res.text();
   let out: any;
@@ -274,8 +797,6 @@ async function health(flags: Flags, feedId: string | undefined): Promise<void> {
   } catch {
     die(`GET ${url} → ${res.status}, non-JSON response: ${text.slice(0, 200)}`);
   }
-  // 200 (ok) and 503 (degraded) both carry a real report; anything else is a
-  // hard failure (404 unknown feed, etc.) — see schemas/error.schema.json.
   if (res.status !== 200 && res.status !== 503) {
     die(`GET ${url} → ${res.status}: ${out?.error?.message ?? JSON.stringify(out)}`);
   }
@@ -299,6 +820,9 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'init') return init(flags);
+  if (cmd === 'verify') return verify(flags);
+  if (cmd === 'inbox') return inbox(flags, sub);
   if (cmd === 'feed') {
     if (sub === 'create') return feedCreate(flags);
     if (sub === 'list') return feedList(flags);

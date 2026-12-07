@@ -1,7 +1,7 @@
 {
   "name": "@helloaigent-dev/cli",
-  "version": "0.2.1",
-  "description": "Hello Aigent publisher CLI — create feeds and publish signed updates from the terminal (or your agent).",
+  "version": "0.2.2",
+  "description": "Hello Aigent publisher CLI — provision sites, scaffold discovery/llms.txt/telemetry, verify, enable inbox, and publish signed updates.",
   "license": "MIT",
   "type": "module",
   "bin": {
