@@ -38,6 +38,7 @@ helloaigent feed create   --title <t> --publisher <name> --site <url> --descript
 helloaigent feed list                                       (needs a workspace API key or admin token)
 helloaigent feed discovery <feed-id> [--out <file>]         (public)
 helloaigent publish       --feed <id> --type <offer|announcement|restock|content>
+                          [--audience <public|subscribers_only>]
                           --title <t> --summary <s> (--body <md> | --body-file <path>)
                           [--data <json>] [--action <json> ...]   (needs a publish token, or a
                           workspace API key for a feed you own)

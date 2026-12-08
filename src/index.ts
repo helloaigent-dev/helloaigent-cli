@@ -48,7 +48,13 @@ function parseArgs(argv: string[]): { positional: string[]; flags: Flags } {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
-      const key = a.slice(2);
+      const raw = a.slice(2);
+      const eq = raw.indexOf('=');
+      if (eq > 0) {
+        set(raw.slice(0, eq), raw.slice(eq + 1));
+        continue;
+      }
+      const key = raw;
       const next = argv[i + 1];
       if (next === undefined || next.startsWith('--')) {
         set(key, true);
@@ -61,6 +67,24 @@ function parseArgs(argv: string[]): { positional: string[]; flags: Flags } {
     }
   }
   return { positional, flags };
+}
+
+function assertAllowedFlags(flags: Flags, allowed: readonly string[], cmdLabel: string): void {
+  const allowSet = new Set(allowed);
+  const unknown = Object.keys(flags).filter((k) => !allowSet.has(k));
+  if (unknown.length > 0) {
+    die(
+      `unknown flag${unknown.length > 1 ? 's' : ''} for \`helloaigent ${cmdLabel}\`: ${unknown.map((k) => `--${k}`).join(', ')} (run \`helloaigent help\` to see valid flags)`,
+    );
+  }
+}
+
+function assertNoExtraArgs(extra: string[], cmdLabel: string): void {
+  if (extra.length > 0) {
+    die(
+      `unexpected argument${extra.length > 1 ? 's' : ''} for \`helloaigent ${cmdLabel}\`: ${extra.join(' ')} (flags must use double-dash \`--flag value\`; run \`helloaigent help\`)`,
+    );
+  }
 }
 
 function str(flags: Flags, key: string): string | undefined {
@@ -244,6 +268,7 @@ Usage:
   helloaigent feed list                                       (needs a workspace API key or admin token)
   helloaigent feed discovery <feed-id> [--out <file>]         (public)
   helloaigent publish       --feed <id> --type <offer|announcement|restock|content>
+                            [--audience <public|subscribers_only>]
                             --title <t> --summary <s> (--body <md> | --body-file <path>)
                             [--data <json>] [--action <json> ...]   (needs publish token,
                             or a workspace API key for a feed you own)
@@ -496,8 +521,8 @@ async function init(flags: Flags): Promise<void> {
               : null,
             'Add head_tags into your site layout <head>',
             'Deploy your site',
-            `npx @helloaigent-dev/cli@0.2.3 verify --feed ${feedId}`,
-            `npx @helloaigent-dev/cli@0.2.3 inbox enable --feed ${feedId}`,
+            `npx @helloaigent-dev/cli@0.2.4 verify --feed ${feedId}`,
+            `npx @helloaigent-dev/cli@0.2.4 inbox enable --feed ${feedId}`,
             claimUrl ? `Hand claim_url to the site owner: ${claimUrl}` : null,
           ].filter(Boolean),
         },
@@ -857,9 +882,36 @@ async function feedDiscovery(flags: Flags, feedId: string | undefined): Promise<
 }
 
 async function publish(flags: Flags): Promise<void> {
+  assertAllowedFlags(
+    flags,
+    [
+      'feed',
+      'type',
+      'audience',
+      'title',
+      'summary',
+      'body',
+      'body-file',
+      'data',
+      'action',
+      'api',
+      'api-key',
+      'admin-token',
+      'token',
+      'help',
+    ],
+    'publish',
+  );
   const creds = loadLocalCredentials();
   const feed = str(flags, 'feed') ?? creds.default_feed ?? die('--feed is required');
   const type = str(flags, 'type') ?? die('--type is required (offer|announcement|restock|content)');
+  if ('audience' in flags && typeof flags.audience !== 'string') {
+    die('--audience requires a value: public or subscribers_only');
+  }
+  const audience = str(flags, 'audience');
+  if (audience !== undefined && audience !== 'public' && audience !== 'subscribers_only') {
+    die('--audience must be public or subscribers_only');
+  }
   const title = str(flags, 'title') ?? die('--title is required');
   const summary = str(flags, 'summary') ?? die('--summary is required');
   const bodyFile = str(flags, 'body-file');
@@ -894,6 +946,7 @@ async function publish(flags: Flags): Promise<void> {
   const out = await call('POST', `${base}/v0/publish`, publishToken(flags, base, feed), {
     feed,
     type,
+    ...(audience ? { audience } : {}),
     title,
     summary,
     body_markdown: bodyMarkdown,
@@ -930,25 +983,52 @@ async function health(flags: Flags, feedId: string | undefined): Promise<void> {
 
 async function main(): Promise<void> {
   const { positional, flags } = parseArgs(process.argv.slice(2));
-  const [cmd, sub, arg] = positional;
+  const [cmd, sub, arg, ...rest] = positional;
 
   if (!cmd || flags.help || cmd === 'help') {
     process.stdout.write(USAGE);
     return;
   }
 
-  if (cmd === 'init') return init(flags);
-  if (cmd === 'verify') return verify(flags);
-  if (cmd === 'inbox') return inbox(flags, sub);
-  if (cmd === 'billing') return billing(flags, sub);
+  if (cmd === 'init') {
+    assertNoExtraArgs(positional.slice(1), 'init');
+    return init(flags);
+  }
+  if (cmd === 'verify') {
+    assertNoExtraArgs(positional.slice(1), 'verify');
+    return verify(flags);
+  }
+  if (cmd === 'inbox') {
+    assertNoExtraArgs(positional.slice(2), `inbox ${sub ?? ''}`.trim());
+    return inbox(flags, sub);
+  }
+  if (cmd === 'billing') {
+    assertNoExtraArgs(positional.slice(2), `billing ${sub ?? ''}`.trim());
+    return billing(flags, sub);
+  }
   if (cmd === 'feed') {
-    if (sub === 'create') return feedCreate(flags);
-    if (sub === 'list') return feedList(flags);
-    if (sub === 'discovery') return feedDiscovery(flags, arg);
+    if (sub === 'create') {
+      assertNoExtraArgs(positional.slice(2), 'feed create');
+      return feedCreate(flags);
+    }
+    if (sub === 'list') {
+      assertNoExtraArgs(positional.slice(2), 'feed list');
+      return feedList(flags);
+    }
+    if (sub === 'discovery') {
+      assertNoExtraArgs(rest, 'feed discovery');
+      return feedDiscovery(flags, arg);
+    }
     die(`unknown feed subcommand: ${sub ?? '(none)'} — see \`helloaigent help\``);
   }
-  if (cmd === 'publish') return publish(flags);
-  if (cmd === 'health') return health(flags, sub);
+  if (cmd === 'publish') {
+    assertNoExtraArgs(positional.slice(1), 'publish');
+    return publish(flags);
+  }
+  if (cmd === 'health') {
+    assertNoExtraArgs(positional.slice(2), 'health');
+    return health(flags, sub);
+  }
 
   die(`unknown command: ${cmd} — see \`helloaigent help\``);
 }
